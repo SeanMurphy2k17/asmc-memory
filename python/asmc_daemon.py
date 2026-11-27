@@ -78,6 +78,8 @@ IDLE_EXIT_SECONDS = int(os.environ.get("ASMC_IDLE_EXIT", "14400"))  # 4 h; the h
 # shown field at 1,200 (recall 3,000, associative 300, project lines 600) and the block was trimmed to a character
 # budget. The sizes that remain are asks: how many recent exchanges, how many matches, how many linked.
 PROJECT_RECENT = int(os.environ.get("ASMC_PROJECT_RECENT", "3"))   # newest exchanges of this project carried
+IMPORTED_SOURCES = {"claude.ai"}           # history brought in from elsewhere: never in the recent slots
+RECENT_IMPORTED_SPAN = 400                 # how far back the recent slots look past imported entries
 EXCLUDE_FILE = os.path.join(STORE, "excluded-projects.txt")  # one path prefix per line; '#' comments
 # The library's own asks, the same dials the minds run on (Sean's grid, 2026-11-13): the word/entity channel
 # brings up at most this many beside the k nearest by meaning.
@@ -353,8 +355,11 @@ class Store:
                 blocks.append(MOOD_LINE.format(mood=mood))
 
         # Recent continuity: the newest exchanges that are NOT already in context.
-        recent_all = self._quiet(self.mem.get_recent, max(recent_n * 4, 20))
-        recent = [e for e in recent_all if not self._excluded(e, session, cutoff)][-recent_n:]
+        # imported history (a claude.ai export) is searchable and comes up by topic, but does not take the
+        # recent slots, which carry this machine's own sessions (2026-11-27)
+        recent_all = self._quiet(self.mem.get_recent, max(recent_n * 4, 20) + RECENT_IMPORTED_SPAN)
+        recent = [e for e in recent_all if not self._excluded(e, session, cutoff)
+                  and (e.get("metaDataTag") or {}).get("source") not in IMPORTED_SOURCES][-recent_n:]
         recent_lines = self._format(recent, seen)
         if recent_lines:
             blocks.append(RECENT_HEAD + "\n" + "\n".join(recent_lines))
