@@ -548,6 +548,43 @@ def _sleep_run(store) -> None:
         SLEEP["finished"] = now_iso()
 
 
+# Sleep by use (2026-12-21, Sean: "make the sleep function happen every 5 million tokens ... then it's more often").
+# Each finished turn reports the tokens it went through (what the model read, cached context included, and wrote);
+# once the count since the last sleep reaches the asked number, a sleep starts and the count starts over. Kept in
+# the store, so it carries across sessions and restarts.
+SLEEP_DUE_FILE = os.path.join(STORE, "sleep_due.json")
+DUE_LOCK = threading.Lock()
+
+
+def read_due() -> dict:
+    d = {"tokens_since": 0, "tokens_total": 0, "every": 0, "auto_sleeps": 0, "last_auto": None}
+    try:
+        with open(SLEEP_DUE_FILE) as f:
+            d.update(json.load(f))
+    except (OSError, ValueError):
+        pass
+    return d
+
+
+def add_usage(store, tokens: int, every: int) -> dict:
+    with DUE_LOCK:
+        d = read_due()
+        d["tokens_since"] += max(0, int(tokens))
+        d["tokens_total"] += max(0, int(tokens))
+        d["every"] = max(0, int(every))
+        started = False
+        if d["every"] and d["tokens_since"] >= d["every"] and not SLEEP["running"]:
+            start_sleep(store)
+            log(f"sleep: {d['tokens_since']} tokens since the last one (every {d['every']}), starting")
+            d.update(tokens_since=0, auto_sleeps=d["auto_sleeps"] + 1, last_auto=now_iso())
+            started = True
+        tmp = SLEEP_DUE_FILE + ".tmp"
+        with open(tmp, "w") as f:
+            json.dump(d, f)
+        os.replace(tmp, SLEEP_DUE_FILE)
+    return dict(d, started=started, sleeping=SLEEP["running"])
+
+
 def start_sleep(store) -> dict:
     if not SLEEP["running"]:
         SLEEP.update(running=True, started=now_iso(), finished=None, batches=0, line="", error="")
@@ -875,6 +912,10 @@ class Handler(BaseHTTPRequestHandler):
                 return self._send(200, out)   # ok false carries the whole reason; the client reads it
             if path == "/sleep" and method == "POST":
                 return self._send(200, start_sleep(store))
+            if path == "/usage" and method == "POST":
+                return self._send(200, add_usage(store, body.get("tokens") or 0, body.get("every") or 0))
+            if path == "/usage" and method == "GET":
+                return self._send(200, dict(read_due(), sleeping=SLEEP["running"], last_sleep=dict(SLEEP)))
             if path == "/sleep" and method == "GET":
                 return self._send(200, dict(SLEEP))
             if path == "/shutdown" and method == "POST":

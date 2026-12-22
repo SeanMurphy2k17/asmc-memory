@@ -342,6 +342,13 @@ async function statusText($: EngineInterface): Promise<string> {
     lines.push(`entries: ${str(stats.stm_entries)} short-term / ${str(stats.ltm_memories)} long-term`)
     lines.push(`mood:    ${st.mood ? `${str(st.mood)} (since ${str(st.mood_updated).slice(0, 16)})` : 'none declared'}`)
     lines.push(`journal: ${str(st.journal_mirror)}`)
+    const due = await daemon($, 'GET', '/usage')
+    if (due) {
+      const every = Number(due.every) || 5_000_000
+      lines.push(
+        `sleep:   ${Number(due.tokens_since).toLocaleString('en-US')} of ${every.toLocaleString('en-US')} tokens since the last; ${str(due.auto_sleeps)} by use so far${due.last_auto ? `, last ${str(due.last_auto)}` : ''}${due.sleeping ? '; sleeping now' : ''}`,
+      )
+    }
   } else {
     lines.push(`daemon:  not running${lastError ? ` (last error: ${lastError})` : ''}`)
   }
@@ -529,6 +536,19 @@ export const register: Register = (on, options) => {
   // Involuntary storage: the prompt and the final answer become one experience.
   on('turn.complete', async ($, e, next) => {
     const done = await next(e)
+    // Sleep by use: every turn's tokens (read, cached context included, and written) go to the daemon, which
+    // starts a sleep once the asked number has passed since the last one. Subagents' turns count too.
+    const u = e.usage
+    const every = num(options.sleepEveryTokens, 5_000_000)
+    if (u && !excluded && ready && Number(options.sleepEveryTokens ?? 1) !== 0) {
+      const tokens = u.input_tokens + u.cache_creation_input_tokens + u.cache_read_input_tokens + u.output_tokens
+      try {
+        const res = await daemonNewRoute($, '/usage', { tokens, every })
+        if (res && res.started === true) $.ui.toast('asmc: memory is sleeping (weaving links); nothing is removed')
+      } catch {
+        // counting is best effort; memory itself never waits on it
+      }
+    }
     if (excluded || e.agentId !== undefined || e.reason !== 'answer' || !ready || !bool(options.autoStore, true)) return done
     try {
       const answer = e.answer.trim()

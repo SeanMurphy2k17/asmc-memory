@@ -1,6 +1,6 @@
 {
   "name": "asmc-memory",
-  "version": "0.3.0",
+  "version": "0.3.1",
   "description": "Persistent semantic memory for Claude Code: involuntary recall injected into every prompt, every exchange remembered across sessions, plus recall / journal_write / set_mood tools. Local only, powered by ASMC.",
   "author": {
     "name": "Sean Murphy"
@@ -55,6 +55,13 @@
       "description": "Attach the last self-declared mood as a default, not a verdict.",
       "required": false,
       "default": true
+    },
+    "sleepEveryTokens": {
+      "type": "number",
+      "title": "Sleep every N tokens",
+      "description": "The memory sleeps (re-weaves links between memories; nothing is removed) each time this many tokens have gone through the model since the last sleep: what it read, cached context included, and what it wrote. 0 turns it off.",
+      "required": false,
+      "default": 5000000
     }
   },
   "icon": "./.claude-plugin/icon.png",

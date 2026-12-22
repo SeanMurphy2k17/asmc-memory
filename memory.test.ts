@@ -40,6 +40,8 @@ function stubEngine(on: any, registered: string[], fetches: Fetch[]) {
     if (path === '/recall') return reply({ text: '- [2026-11-02 21:00] User: hi\n  You: hello', count: 1 })
     if (path === '/journal') return reply({ ok: true })
     if (path === '/mood') return reply({ mood: 'steady', updated: 'now' })
+    if (path === '/usage')
+      return reply({ tokens_since: 0, every: 5_000_000, auto_sleeps: 1, started: true, sleeping: true })
     if (path === '/viewer')
       return reply({
         ok: true,
@@ -287,4 +289,36 @@ test('/asmc viewer has the daemon draw the store and opens the page in the brows
   expect(ran).toContainEqual(['xdg-open', '/home/tester/.claude/asmc-memory/viewer/index.html'])
   expect(res.text).toContain('6102 memories and 79620 link ends')
   expect(res.text).toContain('Opened in your browser.')
+})
+
+test("each turn's tokens go to the daemon, which says when a sleep starts", async ($, on) => {
+  const registered: string[] = []
+  const fetches: Fetch[] = []
+  stubEngine(on, registered, fetches)
+  const toasts: string[] = []
+  on('ui.toast', (_: unknown, e: { text: string }) => {
+    toasts.push(e.text)
+    return { value: undefined }
+  })
+  on('session.messages', () => ({ value: [] }))
+  on('turn.complete', (_: unknown, e: { answer: string }) => ({ text: e.answer }))
+
+  await $.session.start({ cwd: '/work', surface: 'terminal', isInteractive: true })
+  await $.turn.complete({
+    answer: 'done',
+    durationMs: 10,
+    isAborted: false,
+    turnId: 'turn-9',
+    reason: 'answer',
+    usage: {
+      input_tokens: 10,
+      output_tokens: 200,
+      cache_read_input_tokens: 150_000,
+      cache_creation_input_tokens: 3_000,
+      model: 'claude-opus-5-5',
+    },
+  } as any)
+
+  expect(fetches.find(f => f.path === '/usage')?.body).toEqual({ tokens: 153_210, every: 5_000_000 })
+  expect(toasts.some(t => t.includes('sleeping'))).toBe(true)
 })
