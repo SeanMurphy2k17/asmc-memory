@@ -663,10 +663,13 @@ export const register: Register = (on, options) => {
     return { result: res && typeof res.text === 'string' ? res.text : `Memory unavailable: ${lastError || 'daemon not running'}` }
   }).catch(($, e, next) => failed(next))
 
-  on('tool.call', { tool: 'mcp__asmc-memory__recall_part' }, async ($, e) => {
-    const id = str(e.id).trim()
+  // Matched by pattern: the engine's generated tool types list a tool only once it has been connected, so a literal
+  // name for a tool this version adds fails the type check until then.
+  on('tool.call', { tool: /^mcp__asmc-memory__recall_part$/ }, async ($, e) => {
+    const input = e as unknown as { id?: unknown; part?: unknown }
+    const id = str(input.id).trim()
     if (!id) return { result: 'Error: no id given.' }
-    const res = await daemonNewRoute($, '/part', { id, part: num(e.part, 1) })
+    const res = await daemonNewRoute($, '/part', { id, part: num(input.part, 1) })
     return { result: res && typeof res.text === 'string' ? res.text : `Memory unavailable: ${lastError || 'daemon not running'}` }
   }).catch(($, e, next) => failed(next))
 
