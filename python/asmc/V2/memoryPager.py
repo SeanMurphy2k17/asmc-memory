@@ -6,7 +6,9 @@ recalls of 257K and 279K characters jammed her 131K-token window (2026-12-15), a
 Code, at a median of 172K characters, was cut to a 2K preview by a 100K-character limit (found 2026-12-22).
 
 So a reader states its window, and a result that does not fit comes in parts, like a book read a page at a time:
-part 1 at once, each later part when the reader asks for it. Nothing is shortened: the parts, joined, are the
+part 1 at once, each later part when the reader asks for it. When part 1 reaches the reader by another way than the
+later parts (Claude's block rides on the prompt, up to 100K, while each later part is a tool result, up to 50K), the
+reader states the first part's size as well, and a result that fits that first reading comes whole. Nothing is shortened: the parts, joined, are the
 result character for character. Parts break between memories where they can, then at a line break; a memory bigger
 than a part runs on into the next one, and each part says so. A result that fits is returned exactly as given.
 
@@ -31,24 +33,29 @@ class MemoryPager:
         self.keep = int(keep_per_reader)
         self._tag = secrets.token_hex(2)          # tells this process's ids from an earlier process's
         self._count = 0
-        self._readers = {}                        # reader -> {"max_chars", "how", "noun"}
+        self._readers = {}                        # reader -> {"max_chars", "first", "how", "noun"}
         self._held = {}                           # reader -> OrderedDict(id -> record)
         self._where = {}                          # id -> reader
         self._lock = threading.Lock()
 
     # ── what a reader can take ─────────────────────────────────────────────
 
-    def set_window(self, reader: str, max_chars: int, how: str = None, noun: tuple = None) -> None:
+    def set_window(self, reader: str, max_chars: int, how: str = None, noun: tuple = None,
+                   first: int = None) -> None:
         """A reader states the most characters one reading of a result may hold.
         how: how the reader asks for a part, as it would say it; {id} and {n} are filled in
              (default: 'part {n} of {id}').
-        noun: what one item of a result is called, singular and plural (default: ('memory', 'memories'))."""
+        noun: what one item of a result is called, singular and plural (default: ('memory', 'memories')).
+        first: the most the first reading may hold, when part 1 reaches the reader by another way than the parts
+               after it (default: max_chars). A result that fits it comes whole."""
         max_chars = int(max_chars)
-        if max_chars < MIN_WINDOW:
-            raise ValueError(f"a window of {max_chars} characters is too small to read in parts "
-                             f"(at least {MIN_WINDOW})")
+        first = int(first) if first else None
+        for w in (max_chars, first):
+            if w is not None and w < MIN_WINDOW:
+                raise ValueError(f"a window of {w} characters is too small to read in parts "
+                                 f"(at least {MIN_WINDOW})")
         with self._lock:
-            self._readers[reader] = {"max_chars": max_chars, "how": how or "part {n} of {id}",
+            self._readers[reader] = {"max_chars": max_chars, "first": first, "how": how or "part {n} of {id}",
                                      "noun": tuple(noun) if noun else ("memory", "memories")}
 
     def window(self, reader: str):
@@ -58,18 +65,24 @@ class MemoryPager:
     # ── paging ─────────────────────────────────────────────────────────────
 
     def page(self, items, reader: str = "default", max_chars: int = None, kind: str = "Result",
-             sep: str = "\n") -> dict:
+             sep: str = "\n", first_chars: int = None) -> dict:
         """items: the result as a list of strings (one per memory, joined with sep) or one string.
         -> {"text": what to show now, "id": None or the result's id, "part": 1, "parts": n, "chars": total}.
-        With no window for the reader and no max_chars, or when the result fits, text is the result as given."""
+        max_chars / first_chars, when given, stand in for the reader's window and first reading for this result.
+        With no window for the reader and none given, or when the result fits the first reading, text is the
+        result as given."""
         items = [items] if isinstance(items, str) else [str(x) for x in items]
         whole = sep.join(items)
         cfg = dict(self._readers.get(reader) or {"how": "part {n} of {id}", "noun": ("memory", "memories")})
         limit = int(max_chars) if max_chars else cfg.get("max_chars")
-        if not limit or len(whole) <= limit:
+        first = int(first_chars) if first_chars else (None if max_chars else cfg.get("first"))
+        limit = limit or first
+        first = first or limit
+        if not limit or len(whole) <= first:
             return {"text": whole, "id": None, "part": 1, "parts": 1, "chars": len(whole)}
-        if limit < MIN_WINDOW:
-            raise ValueError(f"a window of {limit} characters is too small to read in parts (at least {MIN_WINDOW})")
+        for w in (limit, first):
+            if w < MIN_WINDOW:
+                raise ValueError(f"a window of {w} characters is too small to read in parts (at least {MIN_WINDOW})")
         with self._lock:
             self._count += 1
             rid = f"{self._tag}-{self._count}"
@@ -78,12 +91,13 @@ class MemoryPager:
             starts.append(pos)
             pos += len(it) + len(sep)
         rec = {"id": rid, "reader": reader, "kind": kind, "whole": whole, "items": len(items),
-               "starts": starts, "lens": [len(it) for it in items], "limit": limit,
+               "starts": starts, "lens": [len(it) for it in items], "limit": limit, "first": first,
                "how": cfg["how"], "noun": cfg["noun"]}
         overhead = 700
         while True:
-            rec["bounds"] = self._bounds(rec, limit - overhead)
-            over = max(len(self._render(rec, i)) for i in range(1, len(rec["bounds"]) + 1)) - limit
+            rec["bounds"] = self._bounds(rec, limit - overhead, first - overhead)
+            over = max(len(self._render(rec, i)) - (first if i == 1 else limit)
+                       for i in range(1, len(rec["bounds"]) + 1))
             if over <= 0:
                 break
             overhead += over + 50
@@ -123,13 +137,16 @@ class MemoryPager:
     # ── where the parts break ──────────────────────────────────────────────
 
     @staticmethod
-    def _bounds(rec, budget: int) -> list:
-        """[(a, b), ...]: consecutive slices of the whole, each at most budget long, covering it exactly."""
+    def _bounds(rec, budget: int, first_budget: int = None) -> list:
+        """[(a, b), ...]: consecutive slices of the whole covering it exactly, the first at most first_budget long
+        (default: budget) and each after it at most budget."""
         whole, starts, lens = rec["whole"], rec["starts"], rec["lens"]
         n, out, pos = len(whole), [], 0
-        budget = max(1, budget)
+        later = max(1, budget)
+        first_b = max(1, first_budget) if first_budget else later
         while pos < n:
-            lim = pos + budget
+            cur = first_b if pos == 0 else later
+            lim = pos + cur
             if lim >= n:
                 out.append((pos, n))
                 break
@@ -141,14 +158,14 @@ class MemoryPager:
                     break
             cut = None
             if j is not None:
-                if starts[j] - pos >= budget // 2 or lens[j] <= budget:
+                if starts[j] - pos >= cur // 2 or lens[j] <= later:
                     cut = starts[j]                  # the next memory starts the next part
                 else:
-                    lo = max(starts[j], pos + budget // 2)   # a memory bigger than a part: fill this one
+                    lo = max(starts[j], pos + cur // 2)      # a memory bigger than a part: fill this one
                     nl = whole.rfind("\n", lo, lim)
                     cut = nl + 1 if nl >= lo else lim
             else:
-                nl = whole.rfind("\n", pos + budget // 2, lim)
+                nl = whole.rfind("\n", pos + cur // 2, lim)
                 cut = nl + 1 if nl >= 0 else lim
             if 0 < cut < n and whole[cut - 1] == "\r" and whole[cut] == "\n" and cut - 1 > pos:
                 cut -= 1                              # never part a CR LF pair
@@ -204,7 +221,10 @@ class MemoryPager:
     def _render(self, rec, k: int) -> str:
         a, b = rec["bounds"][k - 1]
         count, rid, total = len(rec["bounds"]), rec["id"], len(rec["whole"])
-        head = (f"[{rec['kind']} {rid}: {_n(total)} characters, more than the {_n(rec['limit'])} one reading holds, "
+        first, limit = rec.get("first") or rec["limit"], rec["limit"]
+        room = (f"more than the {_n(limit)} one reading holds" if first == limit else
+                f"more than one reading holds ({_n(first)} for the first part, {_n(limit)} for each part after it)")
+        head = (f"[{rec['kind']} {rid}: {_n(total)} characters, {room}, "
                 f"so it comes in {count} parts. This is part {k} of {count}, characters {_n(a + 1)} to {_n(b)}. "
                 f"{self._contents(rec, k)}]")
         if k < count:

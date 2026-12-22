@@ -46,3 +46,7 @@ commit; the other files are unchanged and still identical to c3def55. A reader s
 are the result exactly; held in the process, never in the store. The daemon pages the block at 90,000 characters and
 recall results at 45,000, under Claude Code's limits of 100,000 for a hook's text and 50,000 for a tool result.
 The previous `ASMC_API.py` is identical to c3def55's.
+
+Same day, brought to 7ed4bb5 (`ASMC_API.py`, `V2/memoryPager.py`): a reader can give part 1 a size of its own. The
+block's part 1 rides on the prompt (90,000) and every later part is a tool result (45,000); with one size of 90,000
+for both, a live block's parts 2 and 3 (75,009 and 62,396 characters) came back as 2K previews.

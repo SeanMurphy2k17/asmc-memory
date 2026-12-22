@@ -88,7 +88,9 @@ RECENT_PROJECT_HEAD = "Recent in this project, from earlier sessions (most recen
 # Paged reading (2026-12-22): ASMC's pager. Claude Code shows a hook's text whole up to 100,000 characters and a tool
 # result up to 50,000; past that the text goes to a file and a 2,000-character preview is shown (measured: 1,216 of
 # 2,513 blocks went that way). So the block and recall results are given to ASMC with windows a little under those,
-# and whatever is bigger comes in parts that recall_part reads; joined, the parts are the whole.
+# and whatever is bigger comes in parts that recall_part reads; joined, the parts are the whole. Part 1 of a block
+# rides on the prompt (BLOCK_CHARS); everything read through a tool, a recall result and every later part of a block,
+# is a tool result (RECALL_CHARS). One size for both cut a live block's parts 2 and 3 to a preview (2026-12-22).
 BLOCK_CHARS = int(os.environ.get("ASMC_BLOCK_CHARS", "90000"))
 RECALL_CHARS = int(os.environ.get("ASMC_RECALL_CHARS", "45000"))
 PART_HOW = 'recall_part with id "{id}" and part {n}'
@@ -258,7 +260,7 @@ class Store:
         with contextlib.redirect_stdout(quiet):
             from ASMC_API import create_memory  # noqa: WPS433 (vendored)
             self.mem = create_memory()
-        self.mem.set_window("block", BLOCK_CHARS, how=PART_HOW, noun=("entry", "entries"))
+        self.mem.set_window("block", RECALL_CHARS, how=PART_HOW, noun=("entry", "entries"), first=BLOCK_CHARS)
         self.mem.set_window("recall", RECALL_CHARS, how=PART_HOW)
         self.lock = threading.Lock()
         log("store opened: " + quiet.getvalue().strip().replace("\n", " | "))

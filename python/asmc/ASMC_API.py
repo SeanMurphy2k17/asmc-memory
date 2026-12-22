@@ -129,20 +129,24 @@ class AdvancedSemanticMemory:
 
     # --- reading results in parts (2026-12-22) ---
 
-    def set_window(self, reader: str, max_chars: int, how: str = None, noun: tuple = None) -> None:
+    def set_window(self, reader: str, max_chars: int, how: str = None, noun: tuple = None,
+                   first: int = None) -> None:
         """A reader (a tool, a loop, a bridge) states the most characters one reading of a result may hold.
         Results paged for it that are bigger come in parts. how: how that reader asks for a part, with {id} and {n}
-        filled in (e.g. 'recall_part with id "{id}" and part {n}'). noun: what one item is called, singular and plural."""
-        self._pager.set_window(reader, max_chars, how=how, noun=noun)
+        filled in (e.g. 'recall_part with id "{id}" and part {n}'). noun: what one item is called, singular and plural.
+        first: the most the first reading may hold, when part 1 reaches the reader by another way than the parts
+        after it (default: max_chars)."""
+        self._pager.set_window(reader, max_chars, how=how, noun=noun, first=first)
 
     def page(self, items, reader: str = "default", max_chars: int = None, kind: str = "Result",
-             sep: str = "\n") -> dict:
+             sep: str = "\n", first_chars: int = None) -> dict:
         """A formatted result (a list of strings, one per memory, or one string) made ready for a reader.
         If it fits the reader's window, or the reader stated none, it comes back exactly as given; otherwise part 1
         comes back with notes saying what it holds and how to read the next part, and the whole is held in this
         process (never in the store) for page_part. Joined, the parts are the result character for character.
         -> {"text", "id" (None when whole), "part", "parts", "chars"}"""
-        return self._pager.page(items, reader=reader, max_chars=max_chars, kind=kind, sep=sep)
+        return self._pager.page(items, reader=reader, max_chars=max_chars, kind=kind, sep=sep,
+                                first_chars=first_chars)
 
     def page_part(self, result_id: str, n: int) -> str:
         """Part n (from 1) of a result page() split, with its notes."""
