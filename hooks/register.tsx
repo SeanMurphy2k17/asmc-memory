@@ -403,23 +403,49 @@ async function openViewer($: EngineInterface): Promise<string> {
   const url = String(res.url)
   const page = String(res.page)
   await update($, viewerUrl, () => url)
-  let opened = false
-  for (const cmd of [['xdg-open', page], ['open', page]]) {
-    try {
-      const run = await $.process.run(cmd, { timeoutMs: 15_000 })
-      if (run.exitCode === 0) {
-        opened = true
-        break
-      }
-    } catch {
-      // not this system's opener; try the next
-    }
-  }
+  const opened = await openInBrowser($, url)
   const note = `${res.memories} memories and ${res.link_ends} link ends drawn in ${res.secs}s. ${
     opened ? 'Opened in your browser.' : 'Open this in a browser:'
   } ${page}`
   await update($, viewerNote, () => note)
   return note
+}
+
+// A web browser by name first: the system's opener for an .html file can be a word processor
+// or a forwarder (it was, on the machine this was built on), and the page needs WebGL. $BROWSER
+// first, then the common browsers, then the system's opener. The browser starts detached (nohup,
+// in the background), so nothing here can take it down. A name on the PATH can be a stub that
+// only prints an error (Ubuntu's firefox without its snap), so one that is gone within 2 s with a
+// failing exit counts as not there, and the next is tried. A snap browser may not read hidden
+// folders (~/.claude), so for one the page's folder is copied to ~/asmc-memory-viewer (private to
+// the user, overwritten each time) and that copy is opened.
+const OPEN_SH = `u="$1"
+for b in "$BROWSER" firefox chromium chromium-browser google-chrome google-chrome-stable brave-browser microsoft-edge; do
+  if [ -n "$b" ] && command -v "$b" >/dev/null 2>&1; then
+    v="$u"
+    case "$(readlink -f "$(command -v "$b")")" in *snap*)
+      f="\${u#file://}"
+      case "$f" in */.*/*)
+        d="$HOME/asmc-memory-viewer"
+        mkdir -p "$d" && chmod 700 "$d" && cp "$(dirname "$f")"/* "$d"/ && v="file://$d/$(basename "$f")";;
+      esac;;
+    esac
+    nohup "$b" "$v" >/dev/null 2>&1 </dev/null &
+    pid=$!; sleep 2
+    if kill -0 "$pid" 2>/dev/null; then exit 0; fi
+    if wait "$pid"; then exit 0; fi
+  fi
+done
+if [ "$(uname)" = Darwin ]; then exec open "$u"; fi
+exec xdg-open "$u"`
+
+async function openInBrowser($: EngineInterface, url: string): Promise<boolean> {
+  try {
+    const run = await $.process.run(['sh', '-c', OPEN_SH, 'sh', url], { timeoutMs: 30_000 })
+    return run.exitCode === 0
+  } catch {
+    return false
+  }
 }
 
 // One export through the daemon.
@@ -718,7 +744,7 @@ export const register: Register = (on, options) => {
 
   // The pane: the store's size, a folder field and an Export button.
   on('ui.render', { component: 'Pane', requestId: PANE }, async ($, e) => {
-    const { Box, Text, Button, Input, Link } = $.ui.resolve(e)
+    const { Box, Text, Button, Input } = $.ui.resolve(e)
     const url = await read($, viewerUrl)
     const note = await read($, viewerNote)
     const dir = await read($, exportDir)
@@ -735,11 +761,15 @@ export const register: Register = (on, options) => {
           Draws the store as it is now, every memory placed by its six ASMC coordinates with its links, and opens it in
           3D in your browser. Click a memory there to read it whole.
         </Text>
-        <Button key="viewer" variant="primary" onPress={async () => void (await openViewer($))}>
+        <Button key="viewer" variant="primary" onPress={() => void openViewer($)}>
           Open 3D viewer
         </Button>
         {note && <Text dimColor>{note}</Text>}
-        {url && <Link href={url} label="open the last drawing again" />}
+        {url && (
+          <Button key="again" onPress={() => void openInBrowser($, url)}>
+            Open the last drawing again
+          </Button>
+        )}
         <Text> </Text>
         <Text bold>Export memory</Text>
         <Text dimColor>
@@ -757,8 +787,10 @@ export const register: Register = (on, options) => {
         <Button
           key="export"
           variant="primary"
-          onPress={async () => {
-            if (!(await read($, exporting))) await go((await read($, exportDir)).trim())
+          onPress={() => {
+            void (async () => {
+              if (!(await read($, exporting))) await go((await read($, exportDir)).trim())
+            })()
           }}
         >
           {busy ? 'Exporting...' : 'Export now'}

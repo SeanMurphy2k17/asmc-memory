@@ -286,7 +286,12 @@ test('/asmc viewer has the daemon draw the store and opens the page in the brows
   const res = await $.command.run({ command: 'asmc', args: 'viewer' } as any)
 
   expect(fetches.some(f => f.path === '/viewer')).toBe(true)
-  expect(ran).toContainEqual(['xdg-open', '/home/tester/.claude/asmc-memory/viewer/index.html'])
+  // a browser by name first (the system's .html opener can be a word processor), then the opener
+  const open = ran.find(r => r[0] === 'sh' && r[1] === '-c')
+  expect(open).toBeDefined()
+  expect(open![2]).toContain('firefox')
+  expect(open![2]).toContain('xdg-open')
+  expect(open![4]).toBe('file:///home/tester/.claude/asmc-memory/viewer/index.html')
   expect(res.text).toContain('6102 memories and 79620 link ends')
   expect(res.text).toContain('Opened in your browser.')
 })
