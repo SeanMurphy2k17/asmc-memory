@@ -23,7 +23,11 @@ It is the Claude Code port of a setup that first ran a local open-weight model a
 
 A short section is added to the system prompt so Claude knows the block is recall, not instruction, and what the tools are for.
 
-**For you**: `/asmc` (status), `/asmc setup`, `/asmc start`, `/asmc stop`, `/asmc mood <text>`, `/asmc backfill [file]`.
+**For you**: `/asmc` (status), `/asmc export [folder]`, `/asmc viewer`, `/asmc panel`, `/asmc setup`, `/asmc start`, `/asmc stop`, `/asmc mood <text>`, `/asmc backfill [file]`.
+
+**Seeing it.** `/asmc viewer` (or **Open 3D viewer** in the pane) has the daemon draw the store as it is at that moment into `<store>/viewer/` and opens the page in your browser: every memory a point placed by the six coordinates ASMC gave it (or along their three main directions), coloured by layer, project, source, time or link count, with its links, a search over the words, and a slider that replays the store in order. Click a point to read the memory whole and walk its links. It is plain files, no server or port, nothing leaves the machine; drawing reads the store under its lock in well under a second.
+
+**Backing it up.** `/asmc export /some/folder` (or the **Export now** button in the pane that `/asmc panel` opens) writes a whole copy of the store into a new dated folder there, `asmc-memory-export-YYYY-MM-DD_HHMMSS`: every long-term memory with its links, the FAISS index, the short-term window, journal, mood and sleep state. The daemon takes it while holding the store's lock (about a tenth of a second), copies the databases through their own handles so no record is caught half-written, reads the record counts back from the copy, and writes `MANIFEST.json` (every file's size and sha256) and `RESTORE.txt` beside it. The Python environment and NLTK data are not memory and are left out; `/asmc setup` rebuilds them. The folder is remembered for the next export. Put it on another disk than the store if the point is surviving a disk failure.
 
 **One memory, every project.** The store is yours, not a project's: every session on the machine that loads the plugin reads and writes the same memory, in any folder. Each exchange is tagged with the project it came from, the block carries a "recent in this project" line beside the global recent lines, and retrieval seeds from that project's newest memory, so each project stays continuous inside one memory.
 
@@ -94,7 +98,7 @@ Delete the folder to forget everything.
 
 ## How it is built
 
-One Python process (`python/asmc_daemon.py`) owns the store and serves it over a Unix socket. Every Claude Code session on the machine talks to the same daemon, so the FAISS index never has two writers. The daemon starts on demand, exits after four hours of silence, and the hooks start it again (about two seconds) the next time memory is needed. The hooks module (`hooks/register.ts`) is a thin client: `prompt.submit` asks for a context block, `turn.complete` stores the exchange, `tool.call` serves the four tools.
+One Python process (`python/asmc_daemon.py`) owns the store and serves it over a Unix socket. Every Claude Code session on the machine talks to the same daemon, so the FAISS index never has two writers. The daemon starts on demand, exits after four hours of silence, and the hooks start it again (about two seconds) the next time memory is needed. The hooks module (`hooks/register.tsx`) is a thin client: `prompt.submit` asks for a context block, `turn.complete` stores the exchange, `tool.call` serves the four tools.
 
 Prompts are cleaned before storage: harness reminders, IDE selection wrappers, slash-command output and compaction summaries are stripped, so what is remembered is what was actually said. Each entry carries two times: when it was stored, and (for imported exchanges) when it happened; display and the session-exclusion rule use the latter.
 

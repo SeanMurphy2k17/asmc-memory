@@ -10,9 +10,23 @@
 // shared by every session on this machine; these hooks are thin clients over
 // a Unix socket. Nothing leaves the machine.
 
+import { atom, read, update } from 'claude-code'
 import type { EngineInterface, Register } from 'claude-code'
 
+import type { ExportOutcome } from '../types'
+
 const PLUGIN = 'asmc-memory'
+const PANE = 'asmc-memory'
+
+// What the pane draws. The chosen export folder is also kept in $.store, so it
+// outlives the session.
+const exportDir = atom({ plugin: 'asmc-memory', key: 'exportDir' } as const, '', { shape: 'dir-1' })
+const exporting = atom({ plugin: 'asmc-memory', key: 'exporting' } as const, false, { shape: 'busy-1' })
+const viewerUrl = atom({ plugin: 'asmc-memory', key: 'viewerUrl' } as const, '', { shape: 'url-1' })
+const viewerNote = atom({ plugin: 'asmc-memory', key: 'viewerNote' } as const, '', { shape: 'note-1' })
+const lastExport = atom({ plugin: 'asmc-memory', key: 'lastExport' } as const, null as ExportOutcome | null, {
+  shape: 'export-1',
+})
 
 type Paths = {
   home: string
@@ -47,6 +61,10 @@ const USAGE = `/asmc status          store, daemon and counts
 /asmc setup           (re)install the memory's private Python environment
 /asmc start | stop    start or stop the shared memory daemon
 /asmc mood <text>     set the carried-forward mood by hand
+/asmc export [folder] copy the whole memory into a new dated folder there (a backup); without
+                      a folder, the last one used, or ~/asmc-memory-exports
+/asmc panel           open the memory pane, with its Export and 3D viewer buttons
+/asmc viewer          draw the store as it is now and open it in 3D in the browser
 /asmc backfill [file] import this session's transcript (or the given .jsonl) into memory,
                       oldest exchange first; safe to repeat, about a minute per 100 turns`
 
@@ -157,7 +175,7 @@ async function fetchDaemon(
       body: body === undefined ? undefined : JSON.stringify(body),
     })
     if (!res.ok) {
-      lastError = `${path}: HTTP ${res.status} ${res.text.slice(0, 200)}`
+      lastError = `${path}: HTTP ${res.status} ${res.text}`
       return undefined
     }
     return JSON.parse(res.text) as Record<string, unknown>
@@ -333,6 +351,104 @@ async function statusText($: EngineInterface): Promise<string> {
 
 // --- registration ---------------------------------------------------------------
 
+// --- export ---------------------------------------------------------------------
+
+function exportText(o: ExportOutcome): string {
+  if (!o.ok) return `Export failed: ${o.error ?? lastError}`
+  const mb = Math.round((o.bytes ?? 0) / 2 ** 20)
+  return `Exported ${o.memories ?? '?'} long-term memories (${mb} MB, ${o.files ?? '?'} files) to ${o.path}\nRESTORE.txt in that folder says how to put it back.`
+}
+
+// A call to a route this plugin version added. A daemon started before it answers 404:
+// it is stopped (it flushes on the way out) and started again once.
+async function daemonNewRoute(
+  $: EngineInterface,
+  path: string,
+  body: unknown,
+): Promise<Record<string, unknown> | undefined> {
+  if (!paths) return undefined
+  let res = await daemon($, 'POST', path, body)
+  if (!res && lastError.includes('HTTP 404')) {
+    await $.process.run([paths.venvPython, paths.daemonPy, '--stop'], { env: envFor(paths), timeoutMs: 30_000 })
+    socketPath = undefined
+    ready = false
+    if (await ensureDaemon($)) res = await daemon($, 'POST', path, body)
+  }
+  return res
+}
+
+// The 3D viewer: the daemon draws the store into <store>/viewer/ (plain files, no
+// server), then the system's browser opens the page.
+async function openViewer($: EngineInterface): Promise<string> {
+  if (!paths) return `${PLUGIN}: not initialised yet.`
+  $.ui.status('asmc: drawing the memory...')
+  let res: Record<string, unknown> | undefined
+  try {
+    res = await daemonNewRoute($, '/viewer', {})
+  } finally {
+    $.ui.status(undefined)
+  }
+  if (!res || res.ok !== true) {
+    const why = res ? String(res.error ?? 'unknown error') : lastError
+    await update($, viewerNote, () => `Viewer not built: ${why}`)
+    return `Viewer not built: ${why}`
+  }
+  const url = String(res.url)
+  const page = String(res.page)
+  await update($, viewerUrl, () => url)
+  let opened = false
+  for (const cmd of [['xdg-open', page], ['open', page]]) {
+    try {
+      const run = await $.process.run(cmd, { timeoutMs: 15_000 })
+      if (run.exitCode === 0) {
+        opened = true
+        break
+      }
+    } catch {
+      // not this system's opener; try the next
+    }
+  }
+  const note = `${res.memories} memories and ${res.link_ends} link ends drawn in ${res.secs}s. ${
+    opened ? 'Opened in your browser.' : 'Open this in a browser:'
+  } ${page}`
+  await update($, viewerNote, () => note)
+  return note
+}
+
+// One export through the daemon.
+async function runExport($: EngineInterface, folder: string): Promise<ExportOutcome> {
+  const at = () => new Date().toISOString()
+  if (!paths) return { ok: false, error: 'not initialised yet', at: at() }
+  if (!folder) return { ok: false, error: 'no folder given', at: at() }
+  if (await read($, exporting)) return { ok: false, error: 'an export is already running', at: at() }
+  await update($, exporting, () => true)
+  $.ui.status('asmc: exporting memory...')
+  let out: ExportOutcome
+  try {
+    const res = await daemonNewRoute($, '/export', { path: folder })
+    if (!res) out = { ok: false, error: lastError, at: at() }
+    else if (res.ok !== true) out = { ok: false, error: String(res.error ?? 'unknown error'), at: at() }
+    else {
+      const stats = (res.stats ?? {}) as Record<string, unknown>
+      out = {
+        ok: true,
+        path: String(res.path),
+        bytes: Number(res.bytes),
+        files: Number(res.files),
+        memories: Number(stats.ltm_memories),
+        at: at(),
+      }
+      await $.store.set('exportDir', folder)
+    }
+  } finally {
+    $.ui.status(undefined)
+    await update($, exporting, () => false)
+  }
+  await update($, lastExport, () => out)
+  $.ui.toast(out.ok ? `asmc: memory exported to ${out.path}` : `asmc: export failed: ${out.error}`)
+  return out
+}
+
 export const register: Register = (on, options) => {
   on('session.start', async ($, e, next) => {
     const started = await next(e)
@@ -356,10 +472,18 @@ export const register: Register = (on, options) => {
       excludeAfterIso = new Date(await $.clock.now()).toISOString()
       projectDir = (await $.session.cwd()).replace(/\/+$/, '')
       excluded = await isExcludedProject($, projectDir)
+      try {
+        // the export folder last used; a failure here must never cost the memory itself
+        const savedDir = await $.store.get('exportDir')
+        const dir = typeof savedDir === 'string' && savedDir ? savedDir : `${home}/asmc-memory-exports`
+        await update($, exportDir, v => v || dir)
+      } catch (err) {
+        $.ui.log(`${PLUGIN}: export folder not restored: ${String(err)}`, { to: 'debug' })
+      }
       await $.command.register({
         name: 'asmc',
-        description: 'ASMC memory: status, setup, start, stop, mood, backfill',
-        argumentHint: '[status|setup|start|stop|mood <text>|backfill [file]]',
+        description: 'ASMC memory: status, export, viewer, panel, setup, start, stop, mood, backfill',
+        argumentHint: '[status|export [folder]|viewer|panel|setup|start|stop|mood <text>|backfill [file]]',
       })
       if (excluded) {
         $.ui.log(`${PLUGIN}: memory is off in this project (listed in excluded-projects.txt)`, { to: 'debug' })
@@ -417,7 +541,7 @@ export const register: Register = (on, options) => {
         const rows = await $.session.messages()
         for (let i = rows.length - 1; i >= 0; i--) {
           const row = rows[i]
-          if (row.role !== 'user') continue
+          if (!row || row.role !== 'user') continue
           prompt = cleanPrompt(row.text)
           if (prompt) break
         }
@@ -548,6 +672,20 @@ export const register: Register = (on, options) => {
               : `Backfill stopped (exit ${run.exitCode}); run /asmc backfill again to continue where it left off.\n${out}`,
         }
       }
+      case 'export': {
+        const out = await runExport($, arg || (await read($, exportDir)))
+        return { text: exportText(out) }
+      }
+      case 'viewer':
+        return { text: await openViewer($) }
+      case 'panel': {
+        const opened = await $.ui.open({ id: PANE, title: 'ASMC memory' })
+        return {
+          text: opened.isPlaced
+            ? 'Memory pane opened.'
+            : `The pane is not shown here (${opened.reason}). /asmc export [folder] does the same.`,
+        }
+      }
       case 'mood': {
         if (!arg) return { text: 'Usage: /asmc mood <text>' }
         const res = await daemon($, 'POST', '/mood', { mood: arg })
@@ -556,5 +694,57 @@ export const register: Register = (on, options) => {
       default:
         return { text: USAGE }
     }
+  })
+
+  // The pane: the store's size, a folder field and an Export button.
+  on('ui.render', { component: 'Pane', requestId: PANE }, async ($, e) => {
+    const { Box, Text, Button, Input, Link } = $.ui.resolve(e)
+    const url = await read($, viewerUrl)
+    const note = await read($, viewerNote)
+    const dir = await read($, exportDir)
+    const busy = await read($, exporting)
+    const last = await read($, lastExport)
+    const go = async (folder: string) => {
+      await update($, exportDir, () => folder)
+      await runExport($, folder)
+    }
+    return (
+      <Box flexDirection="column">
+        <Text bold>See the memory</Text>
+        <Text dimColor>
+          Draws the store as it is now, every memory placed by its six ASMC coordinates with its links, and opens it in
+          3D in your browser. Click a memory there to read it whole.
+        </Text>
+        <Button key="viewer" variant="primary" onPress={async () => void (await openViewer($))}>
+          Open 3D viewer
+        </Button>
+        {note && <Text dimColor>{note}</Text>}
+        {url && <Link href={url} label="open the last drawing again" />}
+        <Text> </Text>
+        <Text bold>Export memory</Text>
+        <Text dimColor>
+          A whole copy of the store (every memory and its links, the window, journal, mood and sleep state) into a new
+          dated folder inside the folder below. Writes are held for the moment it takes; nothing in the store changes.
+        </Text>
+        <Input
+          key="dir"
+          label="Folder"
+          value={dir}
+          placeholder="~/asmc-memory-exports"
+          submitLabel="export"
+          onSubmit={(v: string) => void go(v.trim())}
+        />
+        <Button
+          key="export"
+          variant="primary"
+          onPress={async () => {
+            if (!(await read($, exporting))) await go((await read($, exportDir)).trim())
+          }}
+        >
+          {busy ? 'Exporting...' : 'Export now'}
+        </Button>
+        {last && <Text color={last.ok ? 'success' : 'error'}>{exportText(last)}</Text>}
+      </Box>
+    )
   })
 }

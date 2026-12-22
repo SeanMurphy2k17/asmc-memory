@@ -1,6 +1,6 @@
 {
   "name": "asmc-memory",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "description": "Persistent semantic memory for Claude Code: involuntary recall injected into every prompt, every exchange remembered across sessions, plus recall / journal_write / set_mood tools. Local only, powered by ASMC.",
   "author": {
     "name": "Sean Murphy"
@@ -57,5 +57,6 @@
       "default": true
     }
   },
-  "icon": "./.claude-plugin/icon.png"
+  "icon": "./.claude-plugin/icon.png",
+  "types": "./types/index.d.ts"
 }

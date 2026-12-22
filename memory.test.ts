@@ -40,6 +40,23 @@ function stubEngine(on: any, registered: string[], fetches: Fetch[]) {
     if (path === '/recall') return reply({ text: '- [2026-11-02 21:00] User: hi\n  You: hello', count: 1 })
     if (path === '/journal') return reply({ ok: true })
     if (path === '/mood') return reply({ mood: 'steady', updated: 'now' })
+    if (path === '/viewer')
+      return reply({
+        ok: true,
+        page: '/home/tester/.claude/asmc-memory/viewer/index.html',
+        url: 'file:///home/tester/.claude/asmc-memory/viewer/index.html',
+        memories: 6102,
+        link_ends: 79620,
+        secs: 0.6,
+      })
+    if (path === '/export')
+      return reply({
+        ok: true,
+        path: `${e.init?.body ? JSON.parse(e.init.body).path : ''}/asmc-memory-export-2026-12-21_213123`,
+        bytes: 150 * 2 ** 20,
+        files: 17,
+        stats: { ltm_memories: 6052 },
+      })
     return { value: { status: 404, ok: false, headers: {}, text: '{}' } }
   })
   on('session.start', (_: unknown, e: { cwd: string }) => ({ cwd: e.cwd }))
@@ -202,4 +219,72 @@ test('every stored exchange and every block request carries the project', async 
   const stored = fetches.find(f => f.path === '/remember')
   expect((stored?.body?.metadata as Record<string, unknown>)?.project).toBe('/work')
   expect((stored?.body?.metadata as Record<string, unknown>)?.platform).toBe('/work')
+})
+
+test('/asmc export sends the folder to the daemon, remembers it and says where the copy went', async ($, on) => {
+  const registered: string[] = []
+  const fetches: Fetch[] = []
+  stubEngine(on, registered, fetches)
+  const stored: Record<string, unknown> = {}
+  on('store.get', (_: unknown, e: { key: string }) => ({ value: stored[e.key] }))
+  on('store.set', (_: unknown, e: { key: string; value: unknown }) => {
+    stored[e.key] = e.value
+    return { value: undefined }
+  })
+  on('ui.status', () => ({ value: undefined }))
+  on('ui.toast', () => ({ value: undefined }))
+  on('command.run', () => ({ text: '' }))
+
+  await $.session.start({ cwd: '/work', surface: 'terminal', isInteractive: true })
+  const res = await $.command.run({ command: 'asmc', args: 'export /backup/minds' } as any)
+
+  expect(fetches.find(f => f.path === '/export')?.body).toEqual({ path: '/backup/minds' })
+  expect(res.text).toContain('Exported 6052 long-term memories (150 MB, 17 files)')
+  expect(res.text).toContain('/backup/minds/asmc-memory-export-2026-12-21_213123')
+  expect(stored.exportDir).toBe('/backup/minds')
+})
+
+test('the memory pane shows the folder field and the Export button on every surface', async ($, on) => {
+  for (const surface of ['terminal', 'desktop', 'vscode', 'mobile'] as const) {
+    const ui = await $.ui.mount({
+      plugin: 'asmc-memory',
+      component: 'Pane',
+      requestId: 'asmc-memory',
+      surface,
+      props: {
+        title: 'ASMC memory',
+        isFocused: false,
+        bodyColumns: 60,
+        placement: 'dock',
+        scroll: { offset: 0, bodyRows: 20 },
+        view: {},
+      },
+    } as any)
+    expect((await ui.find({ type: 'Text', text: /Export memory/ }))?.text).toBe('Export memory')
+    expect(await ui.find({ type: 'Button', key: 'export' })).toBeDefined()
+    expect(await ui.find({ type: 'Button', key: 'viewer' })).toBeDefined()
+    expect(await ui.find({ type: 'Input', key: 'dir' })).toBeDefined()
+    await ui.unmount()
+  }
+})
+
+test('/asmc viewer has the daemon draw the store and opens the page in the browser', async ($, on) => {
+  const registered: string[] = []
+  const fetches: Fetch[] = []
+  stubEngine(on, registered, fetches)
+  const ran: string[][] = []
+  on('process.run', (_: unknown, e: { argv: string[] }) => {
+    ran.push(e.argv)
+    return { value: { exitCode: 0, stdout: '', stderr: '' } }
+  })
+  on('ui.status', () => ({ value: undefined }))
+  on('command.run', () => ({ text: '' }))
+
+  await $.session.start({ cwd: '/work', surface: 'terminal', isInteractive: true })
+  const res = await $.command.run({ command: 'asmc', args: 'viewer' } as any)
+
+  expect(fetches.some(f => f.path === '/viewer')).toBe(true)
+  expect(ran).toContainEqual(['xdg-open', '/home/tester/.claude/asmc-memory/viewer/index.html'])
+  expect(res.text).toContain('6102 memories and 79620 link ends')
+  expect(res.text).toContain('Opened in your browser.')
 })

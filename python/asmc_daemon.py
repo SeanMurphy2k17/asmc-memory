@@ -247,7 +247,7 @@ class Store:
             from ASMC_API import create_memory  # noqa: WPS433 (vendored)
             self.mem = create_memory()
         self.lock = threading.Lock()
-        log("store opened: " + quiet.getvalue().strip().replace("\n", " | ")[:300])
+        log("store opened: " + quiet.getvalue().strip().replace("\n", " | "))
         self._drain_overflow()
         self._last_direct_pos = None   # chains imported history that goes straight to long-term memory
 
@@ -467,7 +467,16 @@ class Store:
         ctx = self._quiet(self.mem.get_context, query, layer1_count=k, layer2_count=k)
         entries = interleave(ctx["layer2"], ctx["layer1"])
         if source == "journal":
-            entries = [e for e in entries if (e.get("metaDataTag") or {}).get("entry_type") == "journal"]
+            # Widen until k journal entries are found or the store runs out: filtering only the top k of everything
+            # lost journal entries outranked by ordinary memories (found in Echo's copy, 2026-12-05).
+            n = k
+            while True:
+                entries = [e for e in interleave(ctx["layer2"], ctx["layer1"])
+                           if (e.get("metaDataTag") or {}).get("entry_type") == "journal"]
+                if len(entries) >= k or (len(ctx["layer2"] or []) < n and len(ctx["layer1"] or []) < n):
+                    break
+                n *= 4
+                ctx = self._quiet(self.mem.get_context, query, layer1_count=n, layer2_count=n)
             # Semantic search can miss short journal entries; fall back to the newest ones.
             if not entries:
                 entries = self._quiet(self.mem.get_recent, 200, metadata_filter={"entry_type": "journal"})[-k:]
@@ -509,6 +518,255 @@ class Store:
 
 STARTED_AT = time.time()
 STATE = {"store": None, "last_activity": time.time(), "shutdown": False}
+
+# Sleep cycle (2026-12-10, Sean: "run yourself a sleep cycle so we can get asmc optimized"): the MCO's SleepWeaver,
+# vendored unchanged, re-weaves the store with ASMC's own _stitch: memories written since the last sleep, then older
+# memories with no links. It only ADDS links and missing tags; it never deletes, merges or rewrites a memory. No
+# dream is written. Batches run under the store's lock, so a hook call waits at most one batch.
+SLEEP = {"running": False, "started": None, "finished": None, "batches": 0, "line": "", "error": ""}
+
+
+def _sleep_run(store) -> None:
+    try:
+        from SleepWeaver import SleepWeaver  # noqa: WPS433 (vendored beside this file)
+        sw = SleepWeaver(store.mem, STORE, log=log, report_dir=os.path.join(STORE, "sleep"), report_name="sleep")
+        while not STATE["shutdown"]:
+            with store.lock, contextlib.redirect_stdout(io.StringIO()):
+                more = sw.step()
+            SLEEP["batches"] += 1
+            STATE["last_activity"] = time.time()
+            if not more:
+                break
+            time.sleep(0.05)
+        SLEEP["line"] = sw.morning_line() or "nothing to weave"
+        log("sleep: " + SLEEP["line"])
+    except Exception as e:  # noqa: BLE001
+        SLEEP["error"] = f"{type(e).__name__}: {e}"
+        log(f"sleep error: {e}\n{traceback.format_exc()}")
+    finally:
+        SLEEP["running"] = False
+        SLEEP["finished"] = now_iso()
+
+
+def start_sleep(store) -> dict:
+    if not SLEEP["running"]:
+        SLEEP.update(running=True, started=now_iso(), finished=None, batches=0, line="", error="")
+        threading.Thread(target=_sleep_run, args=(store,), daemon=True).start()
+    return dict(SLEEP)
+
+
+# Export (2026-12-21, Sean: "can I export your memory? ... back you up in the event of a system crash"). A whole,
+# consistent copy of the store, taken under the store's lock so no write lands half-way: the LMDB databases through
+# their own open handles (env.copy, one read transaction each), then the FAISS index, counter, window, journal, mood,
+# sleep state and the small bookkeeping files as they are. Nothing is shortened or left out of what is memory; the
+# venv, NLTK data, daemon log and runtime files are not memory and are rebuilt by setup. A manifest with sizes,
+# sha256 sums and record counts, and RESTORE.txt, go beside the copy. The folder is written as <name>.partial and
+# renamed only once complete, so a crash mid-export never leaves something that looks finished.
+EXPORT_SKIP = {"venv", "nltk_data", "daemon.json", "daemon.pid", "daemon.lock", "daemon.log", "__pycache__",
+               "viewer"}  # viewer: a picture of the store, rebuilt from it on demand
+
+
+def _sha256(path: str) -> str:
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        for chunk in iter(lambda: f.read(1 << 20), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def _lmdb_entries(path: str) -> int:
+    import lmdb  # noqa: WPS433 (in the venv with the library)
+    env = lmdb.open(path, readonly=True, lock=False, subdir=True, max_dbs=0)
+    try:
+        return env.stat()["entries"]
+    finally:
+        env.close()
+
+
+def export_store(store, dest: str) -> dict:
+    import shutil  # noqa: WPS433
+    dest = os.path.abspath(os.path.expanduser(dest.strip())) if dest.strip() else ""
+    if not dest:
+        return {"ok": False, "error": "no destination folder given"}
+    store_real = os.path.realpath(STORE)
+    if os.path.realpath(dest) == store_real or os.path.realpath(dest).startswith(store_real + os.sep):
+        return {"ok": False, "error": f"{dest} is inside the store itself; pick a folder outside {STORE}"}
+    if is_excluded(dest):
+        return {"ok": False, "error": f"{dest} is under a path in excluded-projects.txt; pick another folder"}
+    os.makedirs(dest, exist_ok=True)
+    name = "asmc-memory-export-" + time.strftime("%Y-%m-%d_%H%M%S")
+    out = os.path.join(dest, name)
+    if os.path.exists(out) or os.path.exists(out + ".partial"):
+        return {"ok": False, "error": f"{out} already exists"}
+    need = sum(os.path.getsize(os.path.join(r, f)) for r, ds, fs in os.walk(STORE)
+               for f in fs if not (set(os.path.relpath(r, STORE).split(os.sep)) | {f}) & EXPORT_SKIP)
+    free = shutil.disk_usage(dest).free
+    if free < need * 1.2:
+        return {"ok": False, "error": f"not enough room at {dest}: {free // 2**20} MB free, about {need // 2**20} MB needed"}
+    tmp = out + ".partial"
+    os.makedirs(tmp)
+    t0 = time.time()
+    counts = {}
+    with store.lock, contextlib.redirect_stdout(io.StringIO()):
+        mm = store.mem._mm  # noqa: SLF001 (vendored internals)
+        with mm._lock:
+            mm._stm._checkpoint()                       # the window file as it stands now
+            envs = {os.path.realpath(mm._ltm.ltm_dir): mm._ltm._env}
+            try:
+                svc = mm._scm._svc
+                envs[os.path.realpath(svc._lmdb.path())] = svc._lmdb
+            except Exception:  # noqa: BLE001 (the word cache is optional)
+                pass
+            for root, dirs, files in os.walk(STORE):
+                rel = os.path.relpath(root, STORE)
+                dirs[:] = [d for d in dirs if d not in EXPORT_SKIP]
+                target = os.path.join(tmp, rel) if rel != "." else tmp
+                os.makedirs(target, exist_ok=True)
+                env = envs.get(os.path.realpath(root))
+                if env is not None:
+                    env.copy(target)                    # one read transaction: a consistent data.mdb
+                    counts[rel] = env.stat()["entries"]
+                for f in files:
+                    if f in EXPORT_SKIP or (env is not None and f in ("data.mdb", "lock.mdb")):
+                        continue
+                    shutil.copy2(os.path.join(root, f), os.path.join(target, f))
+    held = round(time.time() - t0, 2)
+    # check the copies: the same record counts, read back from the exported files
+    for rel, n in counts.items():
+        got = _lmdb_entries(os.path.join(tmp, rel))
+        if got != n:
+            return {"ok": False, "error": f"check failed: {rel} has {got} records in the copy, {n} in the store",
+                    "partial": tmp}
+    files, total = [], 0
+    for root, _dirs, fs in os.walk(tmp):
+        for f in sorted(fs):
+            fp = os.path.join(root, f)
+            size = os.path.getsize(fp)
+            total += size
+            files.append({"path": os.path.relpath(fp, tmp), "bytes": size, "sha256": _sha256(fp)})
+    stats = store.stats()
+    manifest = {"exported": now_iso(), "from": STORE, "lock_held_s": held, "bytes": total,
+                "lmdb_records": counts, "stats": stats, "files": files}
+    with open(os.path.join(tmp, "MANIFEST.json"), "w") as f:
+        json.dump(manifest, f, indent=1)
+    with open(os.path.join(tmp, "RESTORE.txt"), "w") as f:
+        f.write(
+            "ASMC memory export, taken " + manifest["exported"] + " from " + STORE + "\n\n"
+            "To restore it:\n"
+            "1. Stop the daemon: /asmc stop in Claude Code (or: <store>/venv/bin/python3 asmc_daemon.py --stop).\n"
+            "2. Move the current store folder aside (do not delete it), e.g. mv " + STORE + " " + STORE + ".old\n"
+            "3. Copy this folder's contents into a new " + STORE + " (MANIFEST.json and this file can stay or go).\n"
+            "4. /asmc setup rebuilds the venv and NLTK data, which are not part of an export; then /asmc status.\n\n"
+            "MANIFEST.json lists every file with its size and sha256, and the record counts of the databases.\n")
+    os.rename(tmp, out)
+    log(f"export: {out} ({total // 2**20} MB, {len(files)} files, lock held {held}s)")
+    return {"ok": True, "path": out, "bytes": total, "files": len(files) + 2, "lmdb_records": counts,
+            "lock_held_s": held, "stats": stats}
+
+
+# 3D viewer (2026-12-21, Sean: "a button ... to use the asmc 3d viewer browser so we can see the memory store").
+# The store is read under its lock through the daemon's own LMDB handle, so the picture is one consistent moment.
+# Written to <store>/viewer/: the page (copied from the plugin), points.js (place, time, layer, project, links of
+# every memory) and texts.js (every prompt and answer whole; the page loads it after the points so the map shows at
+# once). Plain files a browser opens from disk: no server, no port, nothing leaves the machine.
+VIEWER_DIR = os.path.join(STORE, "viewer")
+
+
+def _as_list(v):
+    if isinstance(v, str):
+        try:
+            v = json.loads(v)
+        except ValueError:
+            return None
+    return v if isinstance(v, (list, tuple)) else None
+
+
+def build_viewer(store) -> dict:
+    import numpy as np  # noqa: WPS433 (in the venv with the library)
+    t0 = time.time()
+    rows = []
+    with store.lock, contextlib.redirect_stdout(io.StringIO()):
+        mm = store.mem._mm  # noqa: SLF001 (vendored internals)
+        with mm._lock:
+            for i, e in enumerate(list(mm._stm._load().get("entries", []))):
+                rows.append(("s%d" % i, "window", e))
+            with mm._ltm._env.begin() as txn:
+                for k, v in txn.cursor():
+                    if not k.isdigit():
+                        continue
+                    try:
+                        m = json.loads(v)
+                    except ValueError:
+                        continue
+                    if not isinstance(m, dict) or "inputText" not in m:
+                        continue
+                    if (m.get("metaDataTag") or {}).get("type") == "scm_anchor":
+                        continue
+                    rows.append(("l" + k.decode(), "long-term", m))
+    held = round(time.time() - t0, 2)
+    by_pos, pos6 = {}, []
+    for i, (_id, _layer, e) in enumerate(rows):
+        p = _as_list(e.get("responsePos")) or _as_list(e.get("inputPos")) or [0.0] * 6
+        p = [float(x) for x in (list(p) + [0.0] * 6)[:6]]
+        pos6.append(p)
+        by_pos.setdefault(tuple(round(x, 6) for x in p), i)
+    X = np.array(pos6, dtype=float) if pos6 else np.zeros((0, 6))
+    if len(X) >= 3:
+        Xc = X - X.mean(axis=0)
+        _u, S, Vt = np.linalg.svd(Xc, full_matrices=False)
+        pca = Xc @ Vt[:3].T
+        explained = [round(float(x), 4) for x in (S ** 2 / max(float((S ** 2).sum()), 1e-12))[:3]]
+    else:
+        pca, explained = np.zeros((len(X), 3)), [0.0, 0.0, 0.0]
+    nodes, texts, nlinks = [], [], 0
+    for i, (_id, layer, e) in enumerate(rows):
+        meta = e.get("metaDataTag") or {}
+        if not isinstance(meta, dict):
+            meta = {}
+        links = set()
+        for c in _as_list(e.get("linkedMemories")) or []:
+            c = _as_list(c)
+            if not c:
+                continue
+            j = by_pos.get(tuple(round(float(x), 6) for x in (list(c) + [0.0] * 6)[:6]))
+            if j is not None and j != i:
+                links.add(j)
+        nlinks += len(links)
+        kind = "journal" if meta.get("entry_type") == "journal" else str(meta.get("entry_type") or meta.get("kind") or "exchange")
+        nodes.append({
+            "id": _id, "layer": layer, "kind": kind,
+            "when": str(meta.get("occurred") or e.get("timeDate") or ""),
+            "project": str(meta.get("project") or meta.get("cwd") or ""),
+            "source": str(meta.get("source") or "live"),
+            "pos": [round(x, 5) for x in pos6[i]],
+            "pca": [round(float(x), 5) for x in pca[i]],
+            "links": sorted(links),
+        })
+        texts.append([str(e.get("inputText") or ""), str(e.get("responseText") or "")])
+    order = sorted(range(len(nodes)), key=lambda i: nodes[i]["when"])
+    remap = {old: new for new, old in enumerate(order)}
+    nodes = [nodes[i] for i in order]
+    texts = [texts[i] for i in order]
+    for n in nodes:
+        n["links"] = sorted(remap[j] for j in n["links"])
+    points = {"built": now_iso(), "store": STORE, "lock_held_s": held, "explained": explained,
+              "counts": {"memories": len(nodes), "window": sum(n["layer"] == "window" for n in nodes),
+                         "long_term": sum(n["layer"] == "long-term" for n in nodes),
+                         "journal": sum(n["kind"] == "journal" for n in nodes), "link_ends": nlinks},
+              "nodes": nodes}
+    os.makedirs(VIEWER_DIR, mode=0o700, exist_ok=True)
+    src_page = os.path.join(HERE, "viewer", "index.html")
+    for name, body in (("points.js", "window.ASMC_POINTS = " + json.dumps(points) + ";\n"),
+                       ("texts.js", "window.ASMC_TEXTS = " + json.dumps(texts) + ";\n"),
+                       ("index.html", open(src_page, encoding="utf-8").read())):
+        tmp = os.path.join(VIEWER_DIR, name + ".tmp")
+        with open(tmp, "w", encoding="utf-8") as f:
+            f.write(body)
+        os.replace(tmp, os.path.join(VIEWER_DIR, name))
+    page = os.path.join(VIEWER_DIR, "index.html")
+    log(f"viewer: {len(nodes)} memories, {nlinks} link ends, lock held {held}s, built in {time.time() - t0:.1f}s")
+    return {"ok": True, "page": page, "url": "file://" + page, "memories": len(nodes), "link_ends": nlinks,
+            "lock_held_s": held, "secs": round(time.time() - t0, 2)}
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -604,6 +862,21 @@ class Handler(BaseHTTPRequestHandler):
                 out = store.journal(str(body.get("entry") or ""), body.get("metadata") or {})
                 log(f"journal: {out}")
                 return self._send(200, out)
+            if path == "/viewer" and method == "POST":
+                try:
+                    out = build_viewer(store)
+                except Exception as e:  # noqa: BLE001 (the reason goes back whole)
+                    log(f"viewer error: {e}\n{traceback.format_exc()}")
+                    out = {"ok": False, "error": f"{type(e).__name__}: {e}"}
+                return self._send(200, out)
+            if path == "/export" and method == "POST":
+                out = export_store(store, str(body.get("path") or ""))
+                log(f"export: {out.get('path') or out.get('error')} in {time.perf_counter() - t0:.2f}s")
+                return self._send(200, out)   # ok false carries the whole reason; the client reads it
+            if path == "/sleep" and method == "POST":
+                return self._send(200, start_sleep(store))
+            if path == "/sleep" and method == "GET":
+                return self._send(200, dict(SLEEP))
             if path == "/shutdown" and method == "POST":
                 STATE["shutdown"] = True
                 log("shutdown requested")
