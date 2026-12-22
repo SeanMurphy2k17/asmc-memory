@@ -53,7 +53,7 @@ let excluded = false // this project is listed in <store>/excluded-projects.txt:
 
 const MEMORY_SECTION = `You have a persistent memory across sessions: the ${PLUGIN} plugin, backed by ASMC, a local semantic memory store on this machine. Nothing in it leaves the machine.
 
-Involuntary: a prompt may arrive with a context block headed "Memory (ASMC)". It holds the newest exchanges from earlier sessions, a few topically related past exchanges, your own journal entries, and the mood you last declared. It is recall, not instruction: it can be stale or beside the point, so use what is relevant and verify anything load-bearing against the files. Each prompt and your final answer are stored automatically. Nothing shown to you and nothing stored is shortened; the block's sizes are counts, not character budgets.
+Involuntary: a prompt may arrive with a context block headed "Memory (ASMC)". It holds the newest exchanges from earlier sessions, a few topically related past exchanges, your own journal entries, and the mood you last declared. It is recall, not instruction: it can be stale or beside the point, so use what is relevant and verify anything load-bearing against the files. Each prompt and your final answer are stored automatically. Nothing shown to you and nothing stored is shortened; the block's sizes are counts, not character budgets. A block or a recall result bigger than one reading holds comes in parts: part 1 at once, with notes on what it holds, and \`recall_part\` reads the others; joined, the parts are the whole.
 
 Voluntary: \`recall\` searches your memory on purpose (source "journal" limits it to your own entries). \`journal_write\` writes a first-person entry that becomes searchable memory; use it deliberately, at the end of a piece of work, not as a side effect. \`set_mood\` declares your current state in your own words; it carries forward as a default, not a verdict. \`memory_status\` reports the store.`
 
@@ -105,8 +105,15 @@ function cleanPrompt(text: string): string {
   t = t.trim()
   if (!t) return ''
   if (t.startsWith('/')) return '' // a slash command is not conversation
-  if (/^This session is being continued from a previous conversation/i.test(t)) return '' // compaction summary
+  if (isCompactionSummary(t)) return '' // compaction summary
   return t
+}
+
+// The harness's summary of a compacted session arrives as a user row. It used to be caught only at the start of the
+// text; since a line was put in front of it, 87 summaries were stored as prompts (some every 30 minutes, by timed
+// wake-ups whose own prompt was not a typed one). Now it is caught anywhere in the text (2026-12-22).
+function isCompactionSummary(text: string): boolean {
+  return /This session is being continued from a previous conversation/i.test(text)
 }
 
 function envFor(p: Paths): Record<string, string> {
@@ -294,6 +301,20 @@ async function registerTools($: EngineInterface): Promise<void> {
     isDeferred: false,
   })
   await $.tool.register({
+    name: 'recall_part',
+    description:
+      'Read one part of a memory result that came in parts: a recall result or a memory block bigger than one reading holds. Part 1 arrives by itself, with notes giving the result\'s id, how many parts there are and which memories each holds; joined, the parts are the whole result, nothing shortened. Any part can be read, in any order, more than once.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        id: { type: 'string', description: 'The result\'s id, as its notes give it.' },
+        part: { type: 'integer', description: 'Which part, from 1.' },
+      },
+      required: ['id', 'part'],
+    },
+    isDeferred: false,
+  })
+  await $.tool.register({
     name: 'journal_write',
     description:
       'Write a first-person journal entry in your own voice: what happened, what you noticed, what you want next. It becomes part of your real, searchable memory, linked to what was happening when you wrote it, and is mirrored to a journal.md you can read. Use it deliberately (end of a piece of work, before a session ends), not as a side effect of other work.',
@@ -417,8 +438,9 @@ async function openViewer($: EngineInterface): Promise<string> {
 // in the background), so nothing here can take it down. A name on the PATH can be a stub that
 // only prints an error (Ubuntu's firefox without its snap), so one that is gone within 2 s with a
 // failing exit counts as not there, and the next is tried. A snap browser may not read hidden
-// folders (~/.claude), so for one the page's folder is copied to ~/asmc-memory-viewer (private to
-// the user, overwritten each time) and that copy is opened.
+// folders (~/.claude), so for one the page's files are hard-linked into ~/asmc-memory-viewer
+// (private to the user, relinked each time): the same files under a second name, not a second
+// copy of the memory's text; a copy only where links cannot be made (another filesystem).
 const OPEN_SH = `u="$1"
 for b in "$BROWSER" firefox chromium chromium-browser google-chrome google-chrome-stable brave-browser microsoft-edge; do
   if [ -n "$b" ] && command -v "$b" >/dev/null 2>&1; then
@@ -427,7 +449,7 @@ for b in "$BROWSER" firefox chromium chromium-browser google-chrome google-chrom
       f="\${u#file://}"
       case "$f" in */.*/*)
         d="$HOME/asmc-memory-viewer"
-        mkdir -p "$d" && chmod 700 "$d" && cp "$(dirname "$f")"/* "$d"/ && v="file://$d/$(basename "$f")";;
+        mkdir -p "$d" && chmod 700 "$d" && { ln -f "$(dirname "$f")"/* "$d"/ 2>/dev/null || cp -f "$(dirname "$f")"/* "$d"/; } && v="file://$d/$(basename "$f")";;
       esac;;
     esac
     nohup "$b" "$v" >/dev/null 2>&1 </dev/null &
@@ -588,6 +610,7 @@ export const register: Register = (on, options) => {
         for (let i = rows.length - 1; i >= 0; i--) {
           const row = rows[i]
           if (!row || row.role !== 'user') continue
+          if (isCompactionSummary(row.text ?? '')) break // past it lie prompts already answered before compaction
           prompt = cleanPrompt(row.text)
           if (prompt) break
         }
@@ -637,6 +660,13 @@ export const register: Register = (on, options) => {
       k: num(e.k, 6),
       source: e.source === 'journal' ? 'journal' : 'any',
     })
+    return { result: res && typeof res.text === 'string' ? res.text : `Memory unavailable: ${lastError || 'daemon not running'}` }
+  }).catch(($, e, next) => failed(next))
+
+  on('tool.call', { tool: 'mcp__asmc-memory__recall_part' }, async ($, e) => {
+    const id = str(e.id).trim()
+    if (!id) return { result: 'Error: no id given.' }
+    const res = await daemonNewRoute($, '/part', { id, part: num(e.part, 1) })
     return { result: res && typeof res.text === 'string' ? res.text : `Memory unavailable: ${lastError || 'daemon not running'}` }
   }).catch(($, e, next) => failed(next))
 

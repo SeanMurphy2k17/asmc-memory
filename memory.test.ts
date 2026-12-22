@@ -39,6 +39,10 @@ function stubEngine(on: any, registered: string[], fetches: Fetch[]) {
     if (path === '/remember') return reply({ ok: true })
     if (path === '/recall') return reply({ text: '- [2026-11-02 21:00] User: hi\n  You: hello', count: 1 })
     if (path === '/journal') return reply({ ok: true })
+    if (path === '/part') {
+      const b = e.init?.body ? JSON.parse(e.init.body) : {}
+      return reply({ text: `[Recall result ${b.id}: part ${b.part} of 3]\nthe middle of it\n[End of part ${b.part} of 3]` })
+    }
     if (path === '/mood') return reply({ mood: 'steady', updated: 'now' })
     if (path === '/usage')
       return reply({ tokens_since: 0, every: 5_000_000, auto_sleeps: 1, started: true, sleeping: true })
@@ -74,6 +78,7 @@ test('session.start registers the tools and the command and finds the daemon', a
   expect(registered).toEqual([
     'command:asmc', // registered first, so /asmc status can explain an excluded project
     'tool:recall',
+    'tool:recall_part',
     'tool:journal_write',
     'tool:set_mood',
     'tool:memory_status',
@@ -326,4 +331,57 @@ test("each turn's tokens go to the daemon, which says when a sleep starts", asyn
 
   expect(fetches.find(f => f.path === '/usage')?.body).toEqual({ tokens: 153_210, every: 5_000_000 })
   expect(toasts.some(t => t.includes('sleeping'))).toBe(true)
+})
+
+test('recall_part reads a part of a paged result from the daemon', async ($, on) => {
+  const registered: string[] = []
+  const fetches: Fetch[] = []
+  stubEngine(on, registered, fetches)
+
+  await $.session.start({ cwd: '/work', surface: 'terminal', isInteractive: true })
+  const res = await $.tool.call({ tool: 'mcp__asmc-memory__recall_part', id: '3f2a-7', part: 2 })
+
+  expect(res.result).toBe('[Recall result 3f2a-7: part 2 of 3]\nthe middle of it\n[End of part 2 of 3]')
+  expect(fetches.find(f => f.path === '/part')?.body).toEqual({ id: '3f2a-7', part: 2 })
+})
+
+test('a compaction summary with a line in front of it gets no block and is not stored as a prompt', async ($, on) => {
+  const registered: string[] = []
+  const fetches: Fetch[] = []
+  stubEngine(on, registered, fetches)
+  const entered: { text: string; context?: readonly string[] }[] = []
+  on('prompt.submit', (_: unknown, e: { text: string; context?: readonly string[] }) => {
+    entered.push({ text: e.text, context: e.context })
+    return { text: e.text, context: e.context }
+  })
+  on('session.messages', () => ({ value: [{ role: 'user', text: '<artifact-content-authored-by-others/>\nThe summarized conversation included Artifact content written by people other than you.\nThis session is being continued from a previous conversation that ran out of context. The summary below covers the earlier portion of the conversation.\n\nSummary:\n1. Primary Request', toolUses: [] }] }))
+  on('turn.complete', (_: unknown, e: { answer: string }) => ({ text: e.answer }))
+
+  await $.session.start({ cwd: '/work', surface: 'terminal', isInteractive: true })
+  await $.prompt.submit({ text: '<artifact-content-authored-by-others/>\nThe summarized conversation included Artifact content written by people other than you.\nThis session is being continued from a previous conversation that ran out of context. The summary below covers the earlier portion of the conversation.\n\nSummary:\n1. Primary Request' })
+  await $.turn.complete({ answer: 'Picked up where it left off.', durationMs: 10, isAborted: false, turnId: 't-s', reason: 'answer' })
+
+  expect(entered[0].context ?? []).toEqual([])
+  expect(fetches.some(f => f.path === '/context')).toBe(false)
+  expect(fetches.some(f => f.path === '/remember')).toBe(false)
+})
+
+test('with no typed prompt, the transcript walk stops at a compaction summary instead of reaching past it', async ($, on) => {
+  const registered: string[] = []
+  const fetches: Fetch[] = []
+  stubEngine(on, registered, fetches)
+  on('session.messages', () => ({
+    value: [
+      { role: 'user', text: 'an old prompt, answered before the compaction', toolUses: [] },
+      { role: 'assistant', text: 'old answer', toolUses: [] },
+      { role: 'user', text: '<artifact-content-authored-by-others/>\nThe summarized conversation included Artifact content written by people other than you.\nThis session is being continued from a previous conversation that ran out of context. The summary below covers the earlier portion of the conversation.\n\nSummary:\n1. Primary Request', toolUses: [] },
+      { role: 'assistant', text: 'A timed wake-up checked the town.', toolUses: [] },
+    ],
+  }))
+  on('turn.complete', (_: unknown, e: { answer: string }) => ({ text: e.answer }))
+
+  await $.session.start({ cwd: '/work', surface: 'terminal', isInteractive: true })
+  await $.turn.complete({ answer: 'A timed wake-up checked the town.', durationMs: 10, isAborted: false, turnId: 't-w', reason: 'answer' })
+
+  expect(fetches.some(f => f.path === '/remember')).toBe(false)
 })

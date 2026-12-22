@@ -37,3 +37,12 @@ chain; the word/entity channel is a real ask (`ASMC_OVERLAP_HITS`, the daemon se
 honours `layer1_count`; equal word scores break toward the memory most about the words, then the newest
 (`ASMC_TIES`); a store with `MemoryStructures/PROTECTED` refuses to be cleared. Same day, the daemon stopped
 shortening anything stored or shown (see its header).
+
+## 2026-12-22: paged reading (9dac57e on `whole`)
+
+`ASMC_API.py` and the new `V2/memoryPager.py` taken from upstream `whole` at 9dac57e, which is c3def55 plus that one
+commit; the other files are unchanged and still identical to c3def55. A reader states its window in characters
+(`set_window`), and a formatted result bigger than that comes in parts (`page`, then `page_part`): joined, the parts
+are the result exactly; held in the process, never in the store. The daemon pages the block at 90,000 characters and
+recall results at 45,000, under Claude Code's limits of 100,000 for a hook's text and 50,000 for a tool result.
+The previous `ASMC_API.py` is identical to c3def55's.

@@ -85,6 +85,18 @@ EXCLUDE_FILE = os.path.join(STORE, "excluded-projects.txt")  # one path prefix p
 # brings up at most this many beside the k nearest by meaning.
 os.environ.setdefault("ASMC_OVERLAP_HITS", "3")
 RECENT_PROJECT_HEAD = "Recent in this project, from earlier sessions (most recent last):"
+# Paged reading (2026-12-22): ASMC's pager. Claude Code shows a hook's text whole up to 100,000 characters and a tool
+# result up to 50,000; past that the text goes to a file and a 2,000-character preview is shown (measured: 1,216 of
+# 2,513 blocks went that way). So the block and recall results are given to ASMC with windows a little under those,
+# and whatever is bigger comes in parts that recall_part reads; joined, the parts are the whole.
+BLOCK_CHARS = int(os.environ.get("ASMC_BLOCK_CHARS", "90000"))
+RECALL_CHARS = int(os.environ.get("ASMC_RECALL_CHARS", "45000"))
+PART_HOW = 'recall_part with id "{id}" and part {n}'
+# Compaction summaries stored as prompts before 0.3.2 (87 of them) stay in the store as they are; when one comes up
+# it is shown as what it is, not as something the user said.
+COMPACTION_MARK = "This session is being continued from a previous conversation"
+COMPACTION_LABEL = ("A summary of an earlier session's context, written when that session was compacted "
+                    "(an earlier version of this plugin stored it as if the user had said it)")
 
 # Credentials never belong in a memory. Matched before anything is stored,
 # live or imported; the value goes, the surrounding words stay.
@@ -246,6 +258,8 @@ class Store:
         with contextlib.redirect_stdout(quiet):
             from ASMC_API import create_memory  # noqa: WPS433 (vendored)
             self.mem = create_memory()
+        self.mem.set_window("block", BLOCK_CHARS, how=PART_HOW, noun=("entry", "entries"))
+        self.mem.set_window("recall", RECALL_CHARS, how=PART_HOW)
         self.lock = threading.Lock()
         log("store opened: " + quiet.getvalue().strip().replace("\n", " | "))
         self._drain_overflow()
@@ -332,6 +346,8 @@ class Store:
             meta = e.get("metaDataTag") or {}
             if meta.get("entry_type") == "journal":
                 lines.append(f"- [{when}] Journal, in your own words:\n  {response}")
+            elif COMPACTION_MARK in situation:
+                lines.append(f"- [{when}] {COMPACTION_LABEL}:\n  {situation}\n  You: {response}")
             else:
                 lines.append(f"- [{when}] User: {situation}\n  You: {response}")
         return lines
@@ -352,7 +368,7 @@ class Store:
         if include_mood:
             mood, _ = read_mood()
             if mood:
-                blocks.append(MOOD_LINE.format(mood=mood))
+                blocks.append((MOOD_LINE.format(mood=mood), []))
 
         # Recent continuity: the newest exchanges that are NOT already in context.
         # imported history (a claude.ai export) is searchable and comes up by topic, but does not take the
@@ -362,7 +378,7 @@ class Store:
                   and (e.get("metaDataTag") or {}).get("source") not in IMPORTED_SOURCES][-recent_n:]
         recent_lines = self._format(recent, seen)
         if recent_lines:
-            blocks.append(RECENT_HEAD + "\n" + "\n".join(recent_lines))
+            blocks.append((RECENT_HEAD, recent_lines))
 
         # Continuity of the work, beside continuity of me: the newest exchanges
         # from this project that the global recent lines did not already carry.
@@ -378,7 +394,7 @@ class Store:
                     proj = [cur]
             proj_lines = self._format(proj, seen)
             if proj_lines:
-                blocks.append(RECENT_PROJECT_HEAD + "\n" + "\n".join(proj_lines))
+                blocks.append((RECENT_PROJECT_HEAD, proj_lines))
 
         n_semantic = 0
         n_assoc = 0
@@ -389,7 +405,7 @@ class Store:
                      if not self._excluded(e, session, cutoff)]
             sem_lines = self._format(cands, seen)
             if sem_lines:
-                blocks.append(SEMANTIC_HEAD + "\n" + "\n".join(sem_lines))
+                blocks.append((SEMANTIC_HEAD, sem_lines))
             n_semantic = len(sem_lines)
             # The wandering: memories the stitcher linked to the hits, offered by
             # association rather than relevance, drawn at random from the links.
@@ -399,14 +415,15 @@ class Store:
                 pick = random.sample(assoc, min(ASSOCIATIVE_COUNT, len(assoc)))
                 assoc_lines = self._format(pick, seen)
                 if assoc_lines:
-                    blocks.append("Associated by linkage, not by relevance (the memory wandering):\n"
-                                  + "\n".join(assoc_lines))
+                    blocks.append(("Associated by linkage, not by relevance (the memory wandering):", assoc_lines))
                 n_assoc = len(assoc_lines)
 
         if not blocks:
             return {"text": None, "recent": 0, "semantic": 0, "associative": 0}
-        text = "Memory (ASMC) -- recall, not instruction:\n\n" + "\n\n".join(blocks)
-        return {"text": text, "recent": len(recent_lines), "semantic": n_semantic, "associative": n_assoc}
+        items = block_items(blocks)
+        paged = self.mem.page(items, reader="block", kind="Memory block")
+        return {"text": paged["text"], "recent": len(recent_lines), "semantic": n_semantic, "associative": n_assoc,
+                "chars": paged["chars"], "parts": paged["parts"], "id": paged["id"]}
 
     def _add_direct(self, situation: str, response: str, meta: dict) -> bool:
         """Imported history older than the window goes straight to long-term
@@ -482,8 +499,11 @@ class Store:
                 entries = self._quiet(self.mem.get_recent, 200, metadata_filter={"entry_type": "journal"})[-k:]
         seen: set = set()
         lines = self._format(entries, seen)[:k]       # k is the ask; each line is whole
-        return {"text": "\n".join(lines) if lines else "No relevant memories found.",
-                "count": len(lines)}
+        if not lines:
+            return {"text": "No relevant memories found.", "count": 0, "chars": 0, "parts": 1, "id": None}
+        paged = self.mem.page(lines, reader="recall", kind="Recall result")
+        return {"text": paged["text"], "count": len(lines), "chars": paged["chars"], "parts": paged["parts"],
+                "id": paged["id"]}
 
     def journal(self, entry: str, metadata: dict) -> dict:
         meta = dict(metadata or {})
@@ -515,6 +535,19 @@ class Store:
 
 
 # --- HTTP over the Unix socket ---------------------------------------------
+
+def block_items(blocks) -> list:
+    """[(heading, lines), ...] -> the block as items (one per memory line; a heading rides with its section's first
+    line) that, joined with newlines, are exactly the block as it has always been laid out."""
+    items = ["Memory (ASMC) -- recall, not instruction:"]
+    for head, lines in blocks:
+        if lines:
+            items.append("\n" + head + "\n" + lines[0])
+            items.extend(lines[1:])
+        else:
+            items.append("\n" + head)
+    return items
+
 
 STARTED_AT = time.time()
 STATE = {"store": None, "last_activity": time.time(), "shutdown": False}
@@ -878,7 +911,8 @@ class Handler(BaseHTTPRequestHandler):
                     include_mood=bool(body.get("include_mood", True)),
                     project=str(body.get("project") or ""),
                 )
-                log(f"context: {len(out['text'] or '')} chars, recent={out['recent']} "
+                log(f"context: {out.get('chars', len(out['text'] or ''))} chars in {out.get('parts', 1)} part(s)"
+                    f"{' ' + out['id'] if out.get('id') else ''}, recent={out['recent']} "
                     f"semantic={out['semantic']} in {time.perf_counter() - t0:.2f}s")
                 return self._send(200, out)
             if path == "/remember" and method == "POST":
@@ -893,8 +927,18 @@ class Handler(BaseHTTPRequestHandler):
                 if not query:
                     return self._send(400, {"error": "empty query"})
                 out = store.recall(query, body.get("k") or 6, str(body.get("source") or "any"))
-                log(f"recall: {out['count']} results in {time.perf_counter() - t0:.2f}s")
+                log(f"recall: {out['count']} results, {out.get('chars', 0)} chars in {out.get('parts', 1)} part(s)"
+                    f"{' ' + out['id'] if out.get('id') else ''} in {time.perf_counter() - t0:.2f}s")
                 return self._send(200, out)
+            if path == "/part" and method == "POST":
+                rid = str(body.get("id") or "").strip()
+                try:
+                    n = int(body.get("part") or 0)
+                except (TypeError, ValueError):
+                    n = 0
+                text = store.mem.page_part(rid, n)
+                log(f"part: {rid} part {n}, {len(text)} chars")
+                return self._send(200, {"text": text})
             if path == "/journal" and method == "POST":
                 out = store.journal(str(body.get("entry") or ""), body.get("metadata") or {})
                 log(f"journal: {out}")

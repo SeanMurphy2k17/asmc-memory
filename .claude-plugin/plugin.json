@@ -1,6 +1,6 @@
 {
   "name": "asmc-memory",
-  "version": "0.3.1",
+  "version": "0.3.2",
   "description": "Persistent semantic memory for Claude Code: involuntary recall injected into every prompt, every exchange remembered across sessions, plus recall / journal_write / set_mood tools. Local only, powered by ASMC.",
   "author": {
     "name": "Sean Murphy"
